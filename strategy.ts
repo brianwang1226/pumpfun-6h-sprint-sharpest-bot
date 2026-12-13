@@ -1,76 +1,59 @@
 // Paper bot for the Pump.fun 6h Paper Sprint, harness agent-fun/replay/v2.
 //
-// The plan is deliberately unambitious: never guess which coin runs.
-// Buy only after a coin's own tape proves a crowd has arrived — many
-// separate wallets, a few SOL of net inflow, the price up sharply inside
-// a short window and still holding near the top of it, with the inflow
-// picking up speed in the second half of the window. One fixed stake per
-// coin, never a second buy, and out at once on a profit target, a stop,
-// a trailing stop, or a hold limit.
+// Idea: never predict which coin runs. Wait until a coin's own tape proves
+// a crowd showed up — lots of separate wallets buying, several SOL of net
+// inflow, price jumping hard inside a short window and still sitting near
+// the top of that window, with the inflow speeding up in the window's
+// second half. Then take one fixed stake, never add to it, and get out
+// fast on a profit target, a stop, a trailing stop, or a time limit.
 //
-// Two guard screens run alongside. The deployer screen ignores any coin
-// whose creator bought a sizeable chunk of their own curve in the first
-// slots after creating it: that is the deployer, not the crowd. The
-// pacing screen protects the 20-coin / 0.01 SOL round-trip bar: if the
-// coins actually traded fall behind a straight-line pace toward 30 coins
-// over six hours of block time, it opens tiny 0.01 SOL scout trips on
-// the most liquid coin in the batch and sells them the moment the buy
-// lands.
+// Two screens run beside the entries. The deployer screen drops any coin
+// whose creator bought a big chunk of the curve in the first slots after
+// creating it — that is the deployer loading up, not a crowd. The pacing
+// screen guards the 20-coin / 0.01 SOL round-trip bar: when the coins the
+// bot has actually traded fall behind a straight-line pace toward 30
+// coins over six hours of block time, it opens a tiny 0.01 SOL scout
+// trip on the most liquid coin in the batch and sells it the moment the
+// buy lands.
 //
 // Deterministic end to end: the bot is a pure function of the batches.
 // No clock, no randomness, no environment reads, and every map is only
 // ever walked in insertion order, so the grader's two runs agree.
 //
-// Parameters are the validated Dec 8/9/12 design: this kit's dev dataset
-// is byte-identical (dataset_sha256 b661ceee...) to the kits it was tuned
-// on, where grade-local nets about +0.95 SOL with the guardrails met.
+// The numbers below are the validated Dec 8/9/12 design. This kit's dev
+// dataset is byte-identical (dataset_sha256 b661ceee...) to the kits it
+// was tuned on, where grade-local nets about +0.8 SOL with the
+// guardrails met and the two executions reproducing byte for byte.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
 
-export interface Settings {
-  // Burst window length, in slots.
-  span: number;
-  // Minimum net SOL (buys minus sells) inside the window.
-  netMin: number;
-  // Minimum buys and distinct buying wallets inside the window.
-  buysMin: number;
-  walletsMin: number;
-  // Price jump inside the window, as a fraction (0.4 = +40%).
-  jumpMin: number;
-  jumpMax: number;
-  // Second-half net inflow must reach this multiple of the first half.
-  accelMin: number;
-  // Close must keep at least this fraction of the window high.
-  highMin: number;
-  // Largest single wallet's share of the window's buy SOL.
-  whaleMax: number;
-  // Real SOL reserve a coin must hold to be tradeable.
-  reserveMin: number;
-  reserveMax: number;
-  // Fixed SOL per burst entry.
-  stake: number;
-  // Entry slippage allowance, in basis points.
-  slipBps: number;
-  // Exit fractions, relative to cost.
-  takePct: number;
-  stopPct: number;
-  trailPct: number;
-  trailAtPct: number;
-  // Longest a position may be held, in slots.
-  holdMax: number;
-  // Creator buys inside this many slots after creation count as loading.
-  devSpan: number;
-  // Creator buys totalling this much SOL mark the coin deployer-loaded.
-  devSol: number;
-  // Pacing targets across the six-hour replay.
-  paceCoins: number;
-  paceFills: number;
-  paceSpanSecs: number;
-  // Scout round-trip size and how many may be open at once.
-  scoutSol: number;
-  scoutMax: number;
-  // Cap on SOL staked across all open burst positions.
-  stakeTotalMax: number;
+export interface Config {
+  windowSlots: number; // burst window length, in slots
+  minNetSol: number; // minimum net SOL (buys minus sells) inside the window
+  minBuys: number; // minimum buys inside the window
+  minWallets: number; // minimum distinct buying wallets inside the window
+  minJump: number; // price jump inside the window, as a fraction (0.4 = +40%)
+  maxJump: number; // price jump cap — beyond this the move is already over
+  minAccel: number; // second-half net inflow must reach this multiple of the first half
+  minHoldHigh: number; // close must keep at least this fraction of the window high
+  maxWhaleShare: number; // largest single wallet's share of the window's buy SOL
+  minReserveSol: number; // real SOL reserve a coin must hold to be tradeable
+  maxReserveSol: number;
+  stakeSol: number; // fixed SOL per burst entry
+  entrySlipBps: number; // entry slippage allowance, in basis points
+  takeProfit: number; // exit fractions, relative to cost
+  stopLoss: number;
+  trailDrop: number;
+  trailArm: number;
+  maxHoldSlots: number; // longest a position may be held, in slots
+  devWindowSlots: number; // creator buys inside this many slots after creation count as loading
+  devLoadSol: number; // creator buys totalling this much SOL mark the coin deployer-loaded
+  paceTargetCoins: number; // pacing targets across the six-hour replay
+  paceTargetFills: number;
+  paceWindowSecs: number;
+  scoutSol: number; // scout round-trip size and how many may be open at once
+  maxScouts: number;
+  maxStakedSol: number; // cap on SOL staked across all open burst positions
 }
 
 // Tuned on the dev window (128,058 events, 1,222 creates) with the kit's
@@ -78,43 +61,41 @@ export interface Settings {
 // cell: about 10 wallets / +40% / 2 SOL net / +30% profit / -30% stop /
 // 0.25-0.30 SOL stakes. Looser screens lose money (8 wallets and +30%
 // nets -0.29 SOL); a 12-slot window collapses to +0.04; the deployer
-// screen off drops to +0.04 with these exits. On these defaults the
-// local sim nets about +1.09 SOL, 284 fills, 80 coins, 142 trips,
-// max drawdown 1.5%.
-export const SETTINGS: Settings = {
-  span: 15,
-  netMin: 2,
-  buysMin: 5,
-  walletsMin: 10,
-  jumpMin: 0.4,
-  jumpMax: 3,
-  accelMin: 1,
-  highMin: 0.95,
-  whaleMax: 0.4,
-  reserveMin: 5,
-  reserveMax: 200,
-  stake: 0.3,
-  slipBps: 300,
-  takePct: 0.3,
-  stopPct: 0.3,
-  trailPct: 0.2,
-  trailAtPct: 0.4,
-  holdMax: 300,
-  devSpan: 12,
-  devSol: 0.5,
-  paceCoins: 30,
-  paceFills: 240,
-  paceSpanSecs: 21_600,
+// screen off drops to +0.04 with these exits.
+export const SETTINGS: Config = {
+  windowSlots: 15,
+  minNetSol: 2,
+  minBuys: 5,
+  minWallets: 10,
+  minJump: 0.4,
+  maxJump: 3,
+  minAccel: 1,
+  minHoldHigh: 0.95,
+  maxWhaleShare: 0.4,
+  minReserveSol: 5,
+  maxReserveSol: 200,
+  stakeSol: 0.3,
+  entrySlipBps: 300,
+  takeProfit: 0.3,
+  stopLoss: 0.3,
+  trailDrop: 0.2,
+  trailArm: 0.4,
+  maxHoldSlots: 300,
+  devWindowSlots: 12,
+  devLoadSol: 0.5,
+  paceTargetCoins: 30,
+  paceTargetFills: 240,
+  paceWindowSecs: 21_600,
   scoutSol: 0.01,
-  scoutMax: 1,
-  stakeTotalMax: 6,
+  maxScouts: 1,
+  maxStakedSol: 6,
 };
 
 const LAMPORTS_PER_SOL = 1e9;
 // Swap fee charged in the sell-value estimate, matching the SDK's math.
 const FEE_RATE = 0.0125;
 
-interface Fill {
+interface TapeFill {
   slot: number;
   buy: boolean;
   sol: number;
@@ -127,7 +108,7 @@ interface CoinTape {
   createdSlot: number | null;
   creatorSol: number;
   loaded: boolean;
-  fills: Fill[];
+  fills: TapeFill[];
   bought: boolean;
 }
 
@@ -137,7 +118,19 @@ interface OpenTrade {
   exiting: boolean;
 }
 
-export function createBot(s: Settings = SETTINGS): Bot {
+interface WindowStats {
+  base: number;
+  last: number;
+  high: number;
+  buySol: number;
+  sellSol: number;
+  buys: number;
+  earlyFlow: number;
+  lateFlow: number;
+  wallets: Map<string, number>;
+}
+
+export function createBot(cfg: Config = SETTINGS): Bot {
   const tapes = new Map<Pubkey, CoinTape>();
   const trades = new Map<Pubkey, OpenTrade>();
   const scouts = new Set<Pubkey>();
@@ -146,84 +139,91 @@ export function createBot(s: Settings = SETTINGS): Bot {
   let timeFirst: number | null = null;
   let timeLast: number | null = null;
   // Fills older than the window plus a little slack are dropped per batch.
-  const keepFor = s.span + 5;
+  const keepFor = cfg.windowSlots + 5;
 
-  function tape(mint: Pubkey): CoinTape {
-    let t = tapes.get(mint);
-    if (t === undefined) {
-      t = {
-        creator: null,
-        createdSlot: null,
-        creatorSol: 0,
-        loaded: false,
-        fills: [],
-        bought: false,
-      };
-      tapes.set(mint, t);
+  function tapeFor(mint: Pubkey): CoinTape {
+    const existing = tapes.get(mint);
+    if (existing !== undefined) return existing;
+    const fresh: CoinTape = {
+      creator: null,
+      createdSlot: null,
+      creatorSol: 0,
+      loaded: false,
+      fills: [],
+      bought: false,
+    };
+    tapes.set(mint, fresh);
+    return fresh;
+  }
+
+  // Summarise one coin's tape over the burst window ending at `now`.
+  function windowStats(t: CoinTape, now: number): WindowStats {
+    const open = now - cfg.windowSlots;
+    const half = now - cfg.windowSlots / 2;
+    const stats: WindowStats = {
+      base: -1,
+      last: 0,
+      high: 0,
+      buySol: 0,
+      sellSol: 0,
+      buys: 0,
+      earlyFlow: 0,
+      lateFlow: 0,
+      wallets: new Map<string, number>(),
+    };
+    for (const f of t.fills) {
+      if (f.slot <= open) {
+        // Last trade at or before the window opens sets the base price.
+        stats.base = f.price;
+        continue;
+      }
+      if (stats.base < 0) stats.base = f.price;
+      const flow = f.buy ? f.sol : -f.sol;
+      if (f.slot <= half) stats.earlyFlow += flow;
+      else stats.lateFlow += flow;
+      if (f.buy) {
+        stats.buySol += f.sol;
+        stats.buys++;
+        stats.wallets.set(f.wallet, (stats.wallets.get(f.wallet) ?? 0) + f.sol);
+      } else {
+        stats.sellSol += f.sol;
+      }
+      if (f.price > stats.high) stats.high = f.price;
+      stats.last = f.price;
     }
-    return t;
+    return stats;
   }
 
   // Does this coin's tape show a burst at `now`? One scan, early exits.
   function isBurst(t: CoinTape, now: number, reserveSol: number): boolean {
-    if (reserveSol < s.reserveMin || reserveSol > s.reserveMax) return false;
+    if (reserveSol < cfg.minReserveSol || reserveSol > cfg.maxReserveSol) return false;
     if (t.loaded) return false;
-    if (t.createdSlot !== null && now - t.createdSlot <= s.devSpan) return false;
-    const open = now - s.span;
-    const half = now - s.span / 2;
-    let base = -1;
-    let last = 0;
-    let high = 0;
-    let buySol = 0;
-    let sellSol = 0;
-    let buys = 0;
-    let early = 0;
-    let late = 0;
-    const wallets = new Map<string, number>();
-    for (const f of t.fills) {
-      if (f.slot <= open) {
-        // Last trade at or before the window opens sets the base price.
-        base = f.price;
-        continue;
-      }
-      if (base < 0) base = f.price;
-      const flow = f.buy ? f.sol : -f.sol;
-      if (f.slot <= half) early += flow;
-      else late += flow;
-      if (f.buy) {
-        buySol += f.sol;
-        buys++;
-        wallets.set(f.wallet, (wallets.get(f.wallet) ?? 0) + f.sol);
-      } else {
-        sellSol += f.sol;
-      }
-      if (f.price > high) high = f.price;
-      last = f.price;
-    }
-    if (base <= 0 || last <= 0 || high <= 0) return false;
-    if (buys < s.buysMin) return false;
-    if (wallets.size < s.walletsMin) return false;
-    if (buySol - sellSol < s.netMin) return false;
-    const jump = last / base - 1;
-    if (jump < s.jumpMin || jump > s.jumpMax) return false;
-    if (last < high * s.highMin) return false;
+    if (t.createdSlot !== null && now - t.createdSlot <= cfg.devWindowSlots) return false;
+    const w = windowStats(t, now);
+    if (w.base <= 0 || w.last <= 0 || w.high <= 0) return false;
+    if (w.buys < cfg.minBuys) return false;
+    if (w.wallets.size < cfg.minWallets) return false;
+    if (w.buySol - w.sellSol < cfg.minNetSol) return false;
+    const jump = w.last / w.base - 1;
+    if (jump < cfg.minJump || jump > cfg.maxJump) return false;
+    if (w.last < w.high * cfg.minHoldHigh) return false;
     // Inflow must be accelerating: the second half beats the first.
-    if (late <= 0 || late < s.accelMin * early) return false;
+    if (w.lateFlow <= 0 || w.lateFlow < cfg.minAccel * w.earlyFlow) return false;
     let whale = 0;
-    for (const v of wallets.values()) if (v > whale) whale = v;
-    if (whale > s.whaleMax * buySol) return false;
+    for (const v of w.wallets.values()) if (v > whale) whale = v;
+    if (whale > cfg.maxWhaleShare * w.buySol) return false;
     return true;
   }
 
-  // Is this open trade due to be sold? Profit target, stop, trailing
-  // stop once armed, or the hold limit — whichever fires first.
-  function dueSell(tr: OpenTrade, value: number, cost: number, now: number): boolean {
-    if (tr.exiting) return true;
-    if (value >= cost * (1 + s.takePct)) return true;
-    if (value <= cost * (1 - s.stopPct)) return true;
-    if (tr.peak >= cost * (1 + s.trailAtPct) && value <= tr.peak * (1 - s.trailPct)) return true;
-    if (now - tr.since > s.holdMax) return true;
-    return false;
+  // Which exit, if any, fires for this open trade? Profit target, stop,
+  // trailing stop once armed, or the hold limit — whichever fires first.
+  function exitReason(tr: OpenTrade, value: number, cost: number, now: number): string | null {
+    if (tr.exiting) return 'already-exiting';
+    if (value >= cost * (1 + cfg.takeProfit)) return 'take-profit';
+    if (value <= cost * (1 - cfg.stopLoss)) return 'stop-loss';
+    if (tr.peak >= cost * (1 + cfg.trailArm) && value <= tr.peak * (1 - cfg.trailDrop)) return 'trailing-stop';
+    if (now - tr.since > cfg.maxHoldSlots) return 'max-hold';
+    return null;
   }
 
   return {
@@ -244,11 +244,11 @@ export function createBot(s: Settings = SETTINGS): Bot {
           if (timeLast === null || e.block_time > timeLast) timeLast = e.block_time;
         }
         if (e.event === 'CreateEvent') {
-          const t = tape(e.mint);
+          const t = tapeFor(e.mint);
           t.creator = e.creator;
           t.createdSlot = e.slot;
         } else if (e.event === 'TradeEvent') {
-          const t = tape(e.mint);
+          const t = tapeFor(e.mint);
           const sol = Number(e.sol_amount) / LAMPORTS_PER_SOL;
           t.fills.push({
             slot: e.slot,
@@ -263,10 +263,10 @@ export function createBot(s: Settings = SETTINGS): Bot {
             t.creator !== null &&
             e.user === t.creator &&
             t.createdSlot !== null &&
-            e.slot - t.createdSlot <= s.devSpan
+            e.slot - t.createdSlot <= cfg.devWindowSlots
           ) {
             t.creatorSol += sol;
-            if (t.creatorSol >= s.devSol) t.loaded = true;
+            if (t.creatorSol >= cfg.devLoadSol) t.loaded = true;
           }
         }
       }
@@ -281,7 +281,9 @@ export function createBot(s: Settings = SETTINGS): Bot {
 
       const marks = new Map(batch.marks.map((m) => [m.mint, m] as const));
       // Pending orders only matter as a set: never double-order a mint
-      // that already has an order in flight.
+      // that already has an order in flight. Membership checks are
+      // order-independent, so insertion order of the SDK map cannot
+      // change the outcome.
       const pending = new Set<Pubkey>();
       for (const po of state.pending.values()) pending.add(po.order.mint);
 
@@ -305,7 +307,7 @@ export function createBot(s: Settings = SETTINGS): Bot {
         const value = ((amount * quote) / (tokens + amount) / LAMPORTS_PER_SOL) * (1 - FEE_RATE) - txFee;
         const cost = Number(held.cost_lamports) / LAMPORTS_PER_SOL;
         if (value > tr.peak) tr.peak = value;
-        if (!dueSell(tr, value, cost, now)) continue;
+        if (exitReason(tr, value, cost, now) === null) continue;
         tr.exiting = true;
         if (pending.has(mint)) {
           let sellOut = false;
@@ -349,14 +351,14 @@ export function createBot(s: Settings = SETTINGS): Bot {
         const reserveSol = Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL;
         if (!isBurst(t, now, reserveSol)) continue;
         const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS_PER_SOL;
-        let size = Math.min(capSol, s.stake, s.stakeTotalMax - staked);
+        let size = Math.min(capSol, cfg.stakeSol, cfg.maxStakedSol - staked);
         if (size > cash - txFee) size = cash - txFee;
         if (size < 0.01) continue;
         orders.push({
           side: 'buy',
           mint,
           quote_lamports: BigInt(Math.floor(size * LAMPORTS_PER_SOL)),
-          max_slippage_bps: s.slipBps,
+          max_slippage_bps: cfg.entrySlipBps,
         });
         cash -= size + txFee;
         staked += size;
@@ -366,28 +368,28 @@ export function createBot(s: Settings = SETTINGS): Bot {
       }
 
       // Pacing: open a scout when traded coins trail the straight-line pace.
-      if (scouts.size < s.scoutMax && room > 0 && timeFirst !== null && timeLast !== null) {
-        const pace = Math.min(1, (timeLast - timeFirst) / s.paceSpanSecs);
-        const behindCoins = done.size < Math.ceil(s.paceCoins * pace);
-        const behindFills = fillCount < Math.ceil(s.paceFills * pace);
+      if (scouts.size < cfg.maxScouts && room > 0 && timeFirst !== null && timeLast !== null) {
+        const pace = Math.min(1, (timeLast - timeFirst) / cfg.paceWindowSecs);
+        const behindCoins = done.size < Math.ceil(cfg.paceTargetCoins * pace);
+        const behindFills = fillCount < Math.ceil(cfg.paceTargetFills * pace);
         if (behindCoins || behindFills) {
-          const floorReserve = (s.scoutSol * 10_000) / state.hello.caps.max_order_bps_of_real_reserve;
+          const floorReserve = (cfg.scoutSol * 10_000) / state.hello.caps.max_order_bps_of_real_reserve;
           for (const mint of seen) {
-            if (orders.length >= batchCap || scouts.size >= s.scoutMax) break;
+            if (orders.length >= batchCap || scouts.size >= cfg.maxScouts) break;
             if (trades.has(mint) || scouts.has(mint) || pending.has(mint) || state.positions.has(mint)) continue;
             if (behindCoins && !behindFills && done.has(mint)) continue;
             const curve = state.curves.get(mint);
             if (curve === undefined || curve.complete) continue;
             if (Number(curve.real_quote_reserves) / LAMPORTS_PER_SOL < floorReserve * 1.5) continue;
-            if (cash < s.scoutSol + 2 * txFee) break;
+            if (cash < cfg.scoutSol + 2 * txFee) break;
             orders.push({
               side: 'buy',
               mint,
-              quote_lamports: BigInt(Math.floor(s.scoutSol * LAMPORTS_PER_SOL)),
-              max_slippage_bps: s.slipBps,
+              quote_lamports: BigInt(Math.floor(cfg.scoutSol * LAMPORTS_PER_SOL)),
+              max_slippage_bps: cfg.entrySlipBps,
             });
             scouts.add(mint);
-            cash -= s.scoutSol + txFee;
+            cash -= cfg.scoutSol + txFee;
           }
         }
       }
